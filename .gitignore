@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Work queues / runtime state
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Raw generation shards (large; archived separately)
+raw/
+results_*/raw/
+shard_*.jsonl
+
+# Logs
+logs/
+*.log
+
+# LaTeX build artifacts
+*.aux
+*.toc
+*.out
+
+# OS / editor
+.DS_Store
+Thumbs.db

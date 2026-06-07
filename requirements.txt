@@ -1,0 +1,11 @@
+# Octo-Agent — core inference + evaluation (Python 3.11)
+vllm>=0.19
+torch>=2.4
+transformers>=4.45
+huggingface_hub>=0.36
+datasets>=2.20
+requests>=2.31
+numpy>=1.26
+pandas>=2.0
+# Figures are generated with R (>= 4.5); see figures/ and install in R:
+#   install.packages(c("ggplot2","patchwork","ggsci","dplyr","tidyr","scales","jsonlite","ggrepel"))
