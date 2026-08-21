@@ -1,6 +1,6 @@
-"""LLM-as-judge HR + SR for Octo-Agent full-grid results.
+"""LLM-as-judge HR + SR for Octo-Agent outputs.
 
-Paper-grade evaluation (replaces the local fuzzy80 + token-overlap proxy used in pilot).
+LLM-based evaluation replacing the local fuzzy80 and token-overlap pilot proxies.
 
 HR (Hallucination Rate, per-claim):
     For each emitted claim, the judge LLM decides whether the claim is grounded
@@ -12,28 +12,30 @@ SR (Success Rate, per-sample):
     given the gold answer. Strict semantic match (paraphrase allowed, but key
     facts must agree).
 
-Usage:
-    HF_TOKEN=... python judge_llm.py \\
-        --results-glob '/home/jn20658/octo_agent_lnz/results/raw/*/shard*.jsonl' \\
-        --dataset /home/jn20658/octo_agent_lnz/benchmarks/all_721.jsonl \\
-        --endpoint http://127.0.0.1:8001 \\
-        --model Qwen2.5-72B-Instruct \\
-        --judge-model Qwen2.5-72B-Instruct \\
-        --out /home/jn20658/octo_agent_lnz/results/judge_metrics.csv
+The caller must select either complete-context judging or a declared fixed
+character window. The selected mode and effective input lengths are written to
+each output row.
 
-The judge runs against any already-up vLLM endpoint. Default uses the same
-Qwen2.5-72B-Instruct server (port 8001). Submit a separate 1-node sbatch
-that boots vLLM, then runs this script.
+The judge runs against an OpenAI-compatible endpoint supplied by the caller.
 
 Output CSV columns:
     run_id, config, backend, sample_id, benchmark,
     n_claims, n_hallucinated, hr,
-    sr_judge (0/1), final_truncated, gold_truncated
+    sr_judge (0/1), context_mode, max_context_chars, max_answer_chars,
+    context_chars, answer_chars, final_truncated, gold_truncated
 """
+
 from __future__ import annotations
-import argparse, csv, glob, json, os, re, sys, time
+
+import argparse
+import csv
+import glob
+import json
+import os
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Optional
+
 import requests
 
 JUDGE_CLAIM_SYSTEM = """You are a strict factual-grounding judge.
@@ -60,8 +62,9 @@ Return strict JSON, no prose:
 """
 
 
-def call_judge(endpoint: str, model: str, system: str, user: str,
-               timeout: int = 60, max_tokens: int = 64) -> dict:
+def call_judge(
+    endpoint: str, model: str, system: str, user: str, timeout: int = 60, max_tokens: int = 64
+) -> dict:
     url = endpoint.rstrip("/") + "/v1/chat/completions"
     payload = {
         "model": model,
@@ -96,7 +99,12 @@ def get_context(sample: dict) -> str:
                 else:
                     parts.append(str(entry[1]))
         return " ".join(parts)
-    return str(sample.get("context", "") or "")
+    context = str(sample.get("context", "") or "")
+    if context:
+        return context
+    if sample.get("available_tools"):
+        return json.dumps(sample["available_tools"], ensure_ascii=False)
+    return ""
 
 
 def get_gold(sample: dict) -> str:
@@ -109,15 +117,35 @@ def get_gold(sample: dict) -> str:
 
 
 def get_question(sample: dict) -> str:
-    return str(sample.get("question") or sample.get("task") or "")
+    return str(sample.get("question") or sample.get("query") or sample.get("task") or "")
 
 
-def judge_record(rec: dict, sample: dict, endpoint: str, model: str) -> dict:
+def select_judge_text(text: str, context_mode: str, max_chars: int) -> str:
+    if context_mode == "complete":
+        return text
+    return text[:max_chars]
+
+
+def find_missing_sample_ids(records: list[dict], dataset: dict[str, dict]) -> list[str]:
+    return sorted({record["sample_id"] for record in records if record["sample_id"] not in dataset})
+
+
+def judge_record(
+    rec: dict,
+    sample: dict,
+    endpoint: str,
+    model: str,
+    context_mode: str,
+    max_context_chars: int,
+    max_answer_chars: int,
+) -> dict:
     ctx = get_context(sample)
     gold = get_gold(sample)
     q = get_question(sample)
     final = rec.get("final", "")
     claims = rec.get("claims", []) or []
+    judge_context = select_judge_text(ctx, context_mode, max_context_chars)
+    judge_answer = select_judge_text(final, context_mode, max_answer_chars)
 
     # HR per claim
     n_claims = len(claims)
@@ -127,7 +155,7 @@ def judge_record(rec: dict, sample: dict, endpoint: str, model: str) -> dict:
         if not payload:
             n_halu += 1
             continue
-        user = f"CONTEXT:\n{ctx[:4000]}\n\nCLAIM: {payload}"
+        user = f"CONTEXT:\n{judge_context}\n\nCLAIM: {payload}"
         verdict = call_judge(endpoint, model, JUDGE_CLAIM_SYSTEM, user)
         if not verdict.get("grounded", False):
             n_halu += 1
@@ -135,7 +163,7 @@ def judge_record(rec: dict, sample: dict, endpoint: str, model: str) -> dict:
     # SR per sample
     sr = 0
     if final and gold:
-        user = f"QUESTION: {q}\n\nGOLD: {gold}\n\nSYSTEM: {final[:2000]}"
+        user = f"QUESTION: {q}\n\nGOLD: {gold}\n\nSYSTEM: {judge_answer}"
         verdict = call_judge(endpoint, model, JUDGE_ANSWER_SYSTEM, user)
         sr = 1 if verdict.get("correct", False) else 0
 
@@ -149,6 +177,11 @@ def judge_record(rec: dict, sample: dict, endpoint: str, model: str) -> dict:
         "n_hallucinated": n_halu,
         "hr": (n_halu / n_claims) if n_claims else None,
         "sr_judge": sr,
+        "context_mode": context_mode,
+        "max_context_chars": max_context_chars if context_mode == "fixed" else None,
+        "max_answer_chars": max_answer_chars if context_mode == "fixed" else None,
+        "context_chars": len(judge_context),
+        "answer_chars": len(judge_answer),
         "final_truncated": final[:200],
         "gold_truncated": gold[:200],
     }
@@ -156,20 +189,48 @@ def judge_record(rec: dict, sample: dict, endpoint: str, model: str) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results-glob", required=True,
-                    help="Glob for raw shard JSONL files.")
-    ap.add_argument("--dataset", required=True,
-                    help="Path to all_721.jsonl with question/context/gold per sample.")
-    ap.add_argument("--endpoint", required=True,
-                    help="vLLM OpenAI endpoint, e.g. http://127.0.0.1:8001")
-    ap.add_argument("--model", required=True,
-                    help="Served model name for the JUDGE (usually Qwen2.5-72B-Instruct).")
+    ap.add_argument("--results-glob", required=True, help="Glob for raw shard JSONL files.")
+    ap.add_argument(
+        "--dataset",
+        required=True,
+        help="Path to the benchmark JSONL with question/context/gold fields.",
+    )
+    ap.add_argument(
+        "--endpoint", required=True, help="vLLM OpenAI endpoint, e.g. http://127.0.0.1:8001"
+    )
+    ap.add_argument(
+        "--model",
+        required=True,
+        help="Served model name for the JUDGE (usually Qwen2.5-72B-Instruct).",
+    )
     ap.add_argument("--out", required=True, help="Output CSV path.")
-    ap.add_argument("--max-workers", type=int, default=8,
-                    help="Parallel HTTP calls to the judge endpoint.")
-    ap.add_argument("--limit", type=int, default=0,
-                    help="Optional cap on number of records (for smoke test).")
+    ap.add_argument(
+        "--context-mode",
+        required=True,
+        choices=("complete", "fixed"),
+        help="Use all available judge inputs or explicit fixed character windows.",
+    )
+    ap.add_argument(
+        "--max-context-chars",
+        type=int,
+        default=4000,
+        help="Evidence-character limit used only when --context-mode=fixed.",
+    )
+    ap.add_argument(
+        "--max-answer-chars",
+        type=int,
+        default=2000,
+        help="System-answer character limit used only when --context-mode=fixed.",
+    )
+    ap.add_argument(
+        "--max-workers", type=int, default=8, help="Parallel HTTP calls to the judge endpoint."
+    )
+    ap.add_argument(
+        "--limit", type=int, default=0, help="Optional cap on number of records (for smoke test)."
+    )
     args = ap.parse_args()
+    if args.max_context_chars <= 0 or args.max_answer_chars <= 0:
+        ap.error("fixed-window character limits must be positive")
 
     # Load dataset
     ds = {}
@@ -184,30 +245,61 @@ def main():
             records.append(json.loads(line))
     if args.limit > 0:
         records = records[: args.limit]
+    missing_sample_ids = find_missing_sample_ids(records, ds)
+    if missing_sample_ids:
+        preview = ", ".join(missing_sample_ids[:10])
+        raise ValueError(
+            f"{len(missing_sample_ids)} result sample IDs are absent from the dataset: {preview}"
+        )
     print(f"[judge_llm] loaded {len(records)} records, {len(ds)} dataset samples", flush=True)
 
     # Process
     out_rows = []
+    failed_runs = []
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=args.max_workers) as ex:
         futures = {}
         for rec in records:
             sample = ds.get(rec["sample_id"], {})
-            futures[ex.submit(judge_record, rec, sample, args.endpoint, args.model)] = rec["run_id"]
+            future = ex.submit(
+                judge_record,
+                rec,
+                sample,
+                args.endpoint,
+                args.model,
+                args.context_mode,
+                args.max_context_chars,
+                args.max_answer_chars,
+            )
+            futures[future] = rec["run_id"]
         for i, fut in enumerate(as_completed(futures), 1):
             try:
                 row = fut.result()
                 out_rows.append(row)
             except Exception as e:
                 print(f"[judge_llm] error on {futures[fut]}: {e}", flush=True)
+                failed_runs.append(futures[fut])
             if i % 200 == 0:
                 elapsed = time.time() - t0
                 rate = i / elapsed
                 eta = (len(records) - i) / rate
-                print(f"[judge_llm] {i}/{len(records)} judged ({rate:.1f}/s, eta {eta/60:.1f}min)", flush=True)
+                print(
+                    f"[judge_llm] {i}/{len(records)} judged ({rate:.1f}/s, eta {eta/60:.1f}min)",
+                    flush=True,
+                )
+
+    if failed_runs:
+        preview = ", ".join(failed_runs[:10])
+        raise RuntimeError(
+            f"Judging failed for {len(failed_runs)} records; no CSV was written. Runs: {preview}"
+        )
 
     # Write CSV
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    output_directory = os.path.dirname(args.out)
+    if output_directory:
+        os.makedirs(output_directory, exist_ok=True)
+    if not out_rows:
+        raise RuntimeError("No records were judged; no output CSV was written.")
     with open(args.out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
         w.writeheader()
@@ -217,6 +309,7 @@ def main():
 
     # Aggregate summary
     from collections import defaultdict
+
     agg = defaultdict(lambda: {"n": 0, "n_claims": 0, "n_halu": 0, "sr": 0})
     for r in out_rows:
         key = (r["config"], r["backend"])

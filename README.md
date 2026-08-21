@@ -1,77 +1,106 @@
 # Octo-Agent
 
-**A multi-agent framework for hallucination-resistant structured reasoning in expert systems.**
+**Reference-preserving claim integration for evidence-bounded multi-agent systems.**
 
-Octo-Agent makes grounding a *deterministic architectural precondition* rather than a post-hoc check. Three peripheral arms operate under a **Local Verifiability Contract**: every emitted claim must carry an evidence span that is a verbatim substring of that arm's bounded retrieved context (**Gate 1**, a byte-level check requiring no LLM call). A non-rewriting **Central Arbiter** commits or contests entries on a typed, append-only blackboard. A monotonicity theorem proves the Arbiter cannot introduce a claim that no arm could ground — a **judge-independent provenance guarantee**: every claim in the final answer is, by construction, traceable to a verbatim evidence span.
+Octo-Agent is a training-free architecture in which agents emit typed records that pair a
+claim with a declared source reference. A deterministic pre-entry gate checks reference
+membership, an append-only blackboard records admitted candidates, and a non-rewriting
+arbiter changes status without changing the admitted payload-reference pair.
 
-This repository contains the reference implementation, the curated **OctoBench-structured** benchmark, the full evaluation pipeline, and the figure-generation scripts for the paper.
+This repository accompanies the manuscript *Octo-Agent: Reference-Preserving Claim
+Integration in Evidence-Bounded Multi-Agent Systems*. It provides retained experiment code,
+benchmark files, focused protocol tests, and the aggregate data released with the TKDE
+submission. Its reproducibility boundary is stated explicitly below.
 
-## Key results
+## Repository map
 
-- Octo-Full hallucination rate (HR) converges to a **1.5 pp band** across four open-weight backends — Qwen2.5-72B 0.252, Llama-3.3-70B-BF16 0.258, Mistral-Large-2411-AWQ 0.264, Qwen2.5-14B 0.267 — versus a **42.6 pp** spread for un-gated single-agent RAG.
-- The convergence is **judge-robust**: an independent, different-family judge reproduces the per-sample HR agreement at Pearson *r* = 0.90 / Cohen *κ* = 0.75.
-- A 200-sample **ToolBench-tool** slice reproduces the pattern on tool-identifier fabrication (Octo-Full HR 0.200 vs 0.275 single-agent RAG; multi-agent debate worst at 0.431).
-- Honest trade-off: task-success rate drops 20–32 pp through disciplined abstention; latency is ~57× single-agent RAG. Built for audit-trail-critical deployments, not interactive chat.
-
-## Repository layout
-
-```
-inference/
-  gate1.py                Gate 1 — deterministic verbatim-span / fuzzy80 check (the only component the proof depends on)
-  arbiter.py              non-rewriting Central Arbiter over the typed append-only blackboard
-  octo_agent_runner.py    per-sample orchestration of arms + gates + arbiter (all 7 configurations)
-  baselines.py            B1 single-RAG, B2 Chain-of-Verification, B3 hierarchical, B4 multi-agent debate
-  vllm_server.py          vLLM serving wrapper
-  judge_llm.py            LLM-as-judge: per-claim grounding (HR) + per-sample success (SR)
-  build_real_metrics.py   aggregate raw shards + judge output -> metrics tables
-  tau_sensitivity.py      Gate-1 fuzzy-threshold (tau) calibration sweep
-  sample_interjudge.py    matched subset sampler for the cross-family judge control
-slurm/
-  dispatcher.py           sqlite work-queue + worker (load matrix -> dispatch runs to a vLLM endpoint)
-data_prep/
-  build_octobench21.py    build the curated OctoBench-structured set (21 samples)
-  build_hotpotqa500.py    sample HotpotQA-multihop (distractor dev, numpy default_rng seed 20260514)
-  build_toolbench200.py   build the ToolBench-tool slice (200 samples)
-  combine_to_721.py       combine into the evaluation panel
-  download_datasets.sh    fetch upstream HotpotQA / ToolBench releases
+```text
+inference/                  retained generation and judging scripts
+tests/                      focused judge-protocol tests
 benchmarks/
-  all_721.jsonl           full evaluation panel (OctoBench 21 + HotpotQA 500 + ToolBench 200)
-  octobench_21.jsonl  hotpotqa_500.jsonl  toolbench_200.jsonl
-manifest/
-  build_matrix.py  sampling_protocol.md  experimental_matrix*.jsonl   (run specifications)
-results/
-  real_metrics_v3.json    aggregated HR/SR/latency per (config, backend, benchmark)
-  judge_metrics_*.csv      per-run LLM-judge output; judge_metrics_toolbench*  for the tool slice
-figures/
-  make_*.R  nature_style.R   ggplot2 scripts + input CSVs for every paper figure
+  all_721.jsonl             legacy filename; actual 521-item primary panel
+  octobench_21.jsonl        21 curated OctoBench-structured items
+  hotpotqa_500.jsonl        500 HotpotQA-multihop items
+  toolbench_200.jsonl       separate static 200-item ToolBench evaluated slice
+data/
+  TKDE_Supplementary_Data_Aggregates.zip
+                             README plus seven current aggregate products
+manifest/                   benchmark record and retained run specifications
+results/, figures/          retained fixed-window diagnostic artifacts
 ```
 
-## Configurations
+The legacy filename `benchmarks/all_721.jsonl` is retained to avoid breaking existing
+scripts. The file contains exactly 521 records: 21 OctoBench-structured items followed by
+500 HotpotQA items. It contains no ToolBench records. ToolBench is a separate static
+200-item, multi-API evaluated slice; the manuscript comparison uses the common 178-item
+panel reported in the aggregate archive. See
+[`manifest/sampling_protocol.md`](manifest/sampling_protocol.md) for hashes, counts, and
+protocol boundaries.
 
-`B1` single-agent RAG · `B2` Chain-of-Verification · `B3` hierarchical (Retriever→Analyst→Manager) · `B4` multi-agent debate · `Octo-CA-only` (arbiter, no gates) · `Octo-LV-only` (gates, no arbiter) · **`Octo-Full`** (Gate 1 + soft entailment pre-filter + Arbiter).
+## Code and protocol checks
 
-## Quickstart
+The retained `inference/` scripts expose the experiment code path. The small public test set
+checks the complete-versus-fixed judge boundary, ToolBench registry serialization, and
+fail-closed dataset identity handling.
 
-1. **Environment.** Python 3.11; `pip install -r requirements.txt`. Figures need R ≥ 4.5 with `ggplot2, patchwork, ggsci, dplyr, tidyr, scales, jsonlite, ggrepel`.
-2. **Data.** Use the included `benchmarks/all_721.jsonl`, or regenerate: `bash data_prep/download_datasets.sh` then `python data_prep/combine_to_721.py`.
-3. **Serve a backend.** `python inference/vllm_server.py --model <hf-id> --served-model-name <name> --port 8001 --tensor-parallel-size 4 --dtype bfloat16`.
-4. **Generate.**
-   ```
-   python slurm/dispatcher.py --queue q.sqlite load --matrix manifest/experimental_matrix.jsonl
-   python slurm/dispatcher.py --queue q.sqlite worker \
-       --backend <be> --endpoint http://127.0.0.1:8001 --model-name <name> \
-       --samples-file benchmarks/all_721.jsonl --out-dir raw \
-       --runner-path inference/octo_agent_runner.py
-   ```
-5. **Judge.** `python inference/judge_llm.py --results-glob 'raw/shard_*.jsonl' --dataset benchmarks/all_721.jsonl --endpoint http://127.0.0.1:8001 --model <judge> --out results/judge.csv`.
-6. **Aggregate + figures.** `python inference/build_real_metrics.py ...`; then `cd figures && Rscript make_fig3_baseline_v2.R` (and the other `make_*.R`).
+```bash
+python -m pip install pytest requests
+python -m pytest -q
+```
 
-> **Note.** Tool registries are passed to the agents as *context* (the ToolBench slice tests tool-identifier grounding); no live tool execution is performed. Per-seed raw generation shards are large and are archived separately (Zenodo); this repository ships the code, benchmarks, aggregated metrics, judge output, and figure scripts.
+Machine-specific cluster launch files are intentionally not part of this release. Install
+`requirements.txt` only when running the broader inference scripts.
+
+## Judge context modes
+
+`inference/judge_llm.py` requires the context mode to be stated explicitly:
+
+```bash
+# Primary protocol: complete available evidence and complete system answer.
+python inference/judge_llm.py \
+  --results-glob "raw/shard_*.jsonl" \
+  --dataset benchmarks/all_721.jsonl \
+  --endpoint http://127.0.0.1:8001 \
+  --model <judge-model> \
+  --context-mode complete \
+  --out results/judge_complete.csv
+
+# Diagnostic protocol: declared fixed evidence and answer windows.
+python inference/judge_llm.py \
+  --results-glob "raw/shard_*.jsonl" \
+  --dataset benchmarks/all_721.jsonl \
+  --endpoint http://127.0.0.1:8001 \
+  --model <judge-model> \
+  --context-mode fixed \
+  --max-context-chars 4000 \
+  --max-answer-chars 2000 \
+  --out results/judge_fixed.csv
+```
+
+Complete-context and fixed-window hallucination rates are protocol-specific and must not be
+pooled. Existing files under `results/` and `figures/` are retained fixed-window diagnostic
+artifacts, not raw sources for the manuscript's complete-context primary estimates.
+
+## Aggregate data and reproducibility boundary
+
+[`data/TKDE_Supplementary_Data_Aggregates.zip`](data/TKDE_Supplementary_Data_Aggregates.zip)
+contains a README and seven checked aggregate products covering:
+
+- the two-backend, 521-item complete-context configuration summaries;
+- paired comparisons, human validation, and evidence-window sensitivity;
+- the ToolBench common-178 comparison; and
+- retained fixed-window cross-backend, cross-judge, and threshold diagnostics.
+
+The archive supports direct cross-checking of reported aggregate values. It does not contain
+the complete item-by-seed generation grid, complete-context judge traces, raw human labels or
+adjudication rows, or all bootstrap inputs. The repository therefore does not claim that the
+complete-context and human-validation aggregates can be independently recomputed from raw
+records. No separate Zenodo archive is claimed for this release.
 
 ## Citation
 
-> Citation details will be added on publication.
+Citation details will be added after publication.
 
 ## License
 
-Released under the MIT License — see [LICENSE](LICENSE).
+Released under the MIT License; see [LICENSE](LICENSE).
